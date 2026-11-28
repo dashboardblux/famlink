@@ -114,3 +114,13 @@ def test_webull_approval_lives_on_the_volume(tmp_path, monkeypatch):
     assert Path(b.wb.TOKEN_DIR) == tmp_path / "webull-token"
     assert b.wb._token_path().parent == tmp_path / "webull-token"
     sys.modules.pop("webull_broker", None)
+
+
+def test_hello_reports_mode_and_page_only(monkeypatch):
+    import link as L
+    monkeypatch.setenv("RAILWAY_PUBLIC_DOMAIN", "famlink-production-1a2b.up.railway.app")
+    monkeypatch.setenv("FAMLINK_TOKEN", "tok")
+    h = L.Link(broker=object(), http=object()).hello()
+    assert h == {"X-Link-Token": "tok", "X-Link-Mode": "PAPER", "X-Link-Url": "https://famlink-production-1a2b.up.railway.app"}
+    monkeypatch.delenv("RAILWAY_PUBLIC_DOMAIN")
+    assert "X-Link-Url" not in L.Link(broker=object(), http=object()).hello()

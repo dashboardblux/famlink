@@ -169,9 +169,18 @@ class Link:
         self.size_pct = 100.0
         self.server_status = "?"
 
+    def hello(self) -> dict:
+        """The token, plus what the friend's FAMFOLIO phone shows: this Link's mode and its own page (Railway sets
+        RAILWAY_PUBLIC_DOMAIN), so the phone can say PAPER / LIVE and offer an "Open my Link" button. Nothing else."""
+        h = {"X-Link-Token": self.token, "X-Link-Mode": self.cfg.mode}
+        dom = (os.getenv("RAILWAY_PUBLIC_DOMAIN") or "").strip()
+        if dom:
+            h["X-Link-Url"] = f"https://{dom}"
+        return h
+
     async def fetch(self) -> list[dict]:
         r = await self.http.get(f"{self.server}/api/v1/famfolio/feed", params={"since": self.st.s["since"]},
-                                headers={"X-Link-Token": self.token}, timeout=8)
+                                headers=self.hello(), timeout=8)
         if r.status_code != 200:
             raise RuntimeError(f"feed {r.status_code}: {r.text[:120]}")
         j = r.json()
