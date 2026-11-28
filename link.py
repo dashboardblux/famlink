@@ -1,0 +1,347 @@
+"""FAM LINK — runs on a FRIEND's own Railway, with the FRIEND's own Webull keys. Follows the desk's signed FAMFOLIO feed.
+
+Variables (Railway → this service → Variables):
+  FAMLINK_SERVER     the FAMFOLIO server address (FAMFOLIO app → Your Link)
+  FAMLINK_TOKEN      the Link token (FAMFOLIO app → Settings → Link token; shown once)
+  FAMLINK_PUBKEY     the feed's public key (FAMFOLIO app → Settings) — every event is checked against it
+  FAMLINK_PANEL_KEY  a password of your choosing for the STOP button on this Link's page
+  FAMLINK_MODE · FAMLINK_MAX_CONTRACTS · FAMLINK_MAX_ORDER_USD · FAMLINK_DAILY_LOSS_USD · FAMLINK_MAX_OPEN · FAMLINK_STOP  (engine.py)
+  LIVE only:  WEBULL_APP_KEY · WEBULL_APP_SECRET · WEBULL_ENV=production   (approve the API login in the Webull app)
+  FAMLINK_DATA       where the Link keeps its state (default /data — attach a Railway volume there)
+
+EXITS DO NOT NEED THE FEED: a LIVE entry places a protective STOP at Webull right after it fills, and anything expiring
+today is closed at 15:50 ET by the Link itself.
+"""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import html
+import json
+import logging
+import os
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, Form, HTTPException
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+import engine as E
+
+log = logging.getLogger("famlink")
+logging.basicConfig(level=logging.INFO)
+POLL_S = 2.0
+FILL_WAIT_S = 60
+
+
+def _data() -> Path:
+    p = Path(os.getenv("FAMLINK_DATA") or "/data")
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        p = Path("/tmp/famlink")
+        p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+class State:
+    def __init__(self, path: Path | None = None):
+        self.path = (path or _data()) / "state.json"
+        try:
+            self.s = json.loads(self.path.read_text())
+        except Exception:  # noqa: BLE001
+            self.s = {}
+        self.s.setdefault("since", 0)
+        self.s.setdefault("positions", {})
+        self.s.setdefault("closed", [])
+        self.s.setdefault("log", [])
+        self.s.setdefault("halted", False)
+
+    def save(self) -> None:
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.s))
+        tmp.replace(self.path)
+
+    def note(self, text: str) -> None:
+        log.info(text)
+        self.s["log"] = [{"at": time.time(), "text": text}, *self.s["log"]][:200]
+
+
+# ── brokers ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+class PaperBroker:
+    """Fills at the desk's own fill price (the price the event carries): what following would have done, no money."""
+    name = "PAPER"
+
+    async def buy(self, ev: dict, order: dict) -> dict:
+        return {"filled": order["qty"], "price": float(ev["price"]), "stopId": None}
+
+    async def sell(self, p: dict, qty: int, limit: float, price_hint: float | None) -> dict:
+        return {"filled": qty, "price": float(price_hint if price_hint is not None else limit)}
+
+    async def replace_stop(self, p: dict) -> None:
+        return None
+
+
+class WebullBroker:
+    """The friend's own Webull account through backend/services/webull_broker (its caps are set from this Link's)."""
+    name = "LIVE"
+
+    def __init__(self, cfg: E.Cfg):
+        os.environ["AUTOTRADE_LIVE"] = "1"
+        os.environ["AUTOTRADE_MAX_CONTRACTS"] = str(cfg.max_contracts)
+        os.environ["AUTOTRADE_MAX_ORDER_USD"] = str(cfg.max_order_usd)
+        import webull_broker as wb
+        self.wb = wb
+
+    async def _wait(self, coid: str) -> dict:
+        t0 = time.time()
+        det = {"state": "WORKING", "filled": 0}
+        while time.time() - t0 < FILL_WAIT_S:
+            det = await asyncio.to_thread(self.wb.order_detail, coid)
+            if det["state"] in ("FILLED", "DEAD"):
+                return det
+            await asyncio.sleep(2)
+        await asyncio.to_thread(self.wb.cancel, coid)
+        await asyncio.sleep(2)
+        return await asyncio.to_thread(self.wb.order_detail, coid)
+
+    def _contract(self, p: dict) -> dict:
+        return {"symbol": p["symbol"], "expiry": p["expiry"], "strike": float(p["strike"]), "right": p["right"]}
+
+    async def _stop(self, p: dict) -> str | None:
+        if not p.get("stop") or p["qty"] < 1:
+            return None
+        r = await asyncio.to_thread(lambda: self.wb.place_option_limit(**self._contract(p), side="SELL", intent="SELL_TO_CLOSE", qty=p["qty"],
+                                                                         limit=p["stop"], order_type="STOP_LOSS", stop=p["stop"]))
+        return r.get("clientOrderId") if r.get("ok") else None
+
+    async def buy(self, ev: dict, order: dict) -> dict:
+        coid = uuid.uuid4().hex[:24]
+        c = {"symbol": ev["symbol"], "expiry": ev["expiry"], "strike": float(ev["strike"]), "right": ev["right"]}
+        r = await asyncio.to_thread(lambda: self.wb.place_option_limit(**c, side="BUY", intent="BUY_TO_OPEN", qty=order["qty"],
+                                                                         limit=order["limit"], client_order_id=coid))
+        if not r.get("ok"):
+            return {"filled": 0, "error": r.get("refused") or r.get("error") or f"status {r.get('status')}"}
+        det = await self._wait(coid)
+        filled = int(det.get("filled") or 0)
+        out = {"filled": filled, "price": det.get("price") or order["limit"], "stopId": None}
+        if filled:
+            out["stopId"] = await self._stop({**c, "qty": filled, "stop": order.get("stop")})
+        return out
+
+    async def sell(self, p: dict, qty: int, limit: float, price_hint: float | None) -> dict:
+        if p.get("stopId"):                                   # the stop must not sell the same contracts twice
+            await asyncio.to_thread(self.wb.cancel, p["stopId"])
+            p["stopId"] = None
+        coid = uuid.uuid4().hex[:24]
+        r = await asyncio.to_thread(lambda: self.wb.place_option_limit(**self._contract(p), side="SELL", intent="SELL_TO_CLOSE", qty=qty,
+                                                                         limit=limit, client_order_id=coid))
+        if not r.get("ok"):
+            return {"filled": 0, "error": r.get("refused") or r.get("error")}
+        det = await self._wait(coid)
+        return {"filled": int(det.get("filled") or 0), "price": det.get("price") or limit}
+
+    async def replace_stop(self, p: dict) -> None:
+        if p.get("stopId"):
+            await asyncio.to_thread(self.wb.cancel, p["stopId"])
+        p["stopId"] = await self._stop(p)
+
+
+# ── the loop ────────────────────────────────────────────────────────────────────────────────────────────────────────
+class Link:
+    def __init__(self, cfg: E.Cfg | None = None, state: State | None = None, broker=None, http=None):
+        self.cfg = cfg or E.Cfg.from_env()
+        self.st = state or State()
+        self.broker = broker or (WebullBroker(self.cfg) if self.cfg.mode == "LIVE" else PaperBroker())
+        self.http = http
+        self.server = (os.getenv("FAMLINK_SERVER") or "").rstrip("/")
+        self.token = os.getenv("FAMLINK_TOKEN") or ""
+        self.pub = os.getenv("FAMLINK_PUBKEY") or ""
+        self.last_ok = 0.0
+        self.last_error: str | None = None
+        self.size_pct = 100.0
+        self.server_status = "?"
+
+    async def fetch(self) -> list[dict]:
+        r = await self.http.get(f"{self.server}/api/v1/famfolio/feed", params={"since": self.st.s["since"]},
+                                headers={"X-Link-Token": self.token}, timeout=8)
+        if r.status_code != 200:
+            raise RuntimeError(f"feed {r.status_code}: {r.text[:120]}")
+        j = r.json()
+        self.size_pct = float(j.get("sizePct") or 100)
+        self.server_status = j.get("status") or "?"
+        return j.get("events") or []
+
+    async def handle(self, ev: dict, now_s: float) -> None:
+        if not E.verify(ev, self.pub):
+            self.st.note(f"✗ dropped event {ev.get('seq')}: the signature does not match the pinned key")
+            return
+        if ev["kind"] in ("OPEN", "ADD"):
+            if ev["kind"] == "ADD":
+                self.st.note(f"· {ev['setup']} added on {ev['symbol']} {ev['strike']:g}{ev['right']} — the Link does not add")
+                return
+            if self.st.s.get("halted"):
+                self.st.note("· skipped an entry: STOP pressed on this Link")
+                return
+            order, why = E.plan_open(ev, self.cfg, self.st.s, self.size_pct, now_s)
+            tag = f"{ev['symbol']} {float(ev['strike']):g}{ev['right']} ({ev.get('setup')})"
+            if not order:
+                self.st.note(f"· skipped {tag}: {why}")
+                return
+            res = await self.broker.buy(ev, order)
+            if not res.get("filled"):
+                self.st.note(f"✗ {tag}: not filled at ≤ {order['limit']:.2f}{' — ' + res['error'] if res.get('error') else ''}")
+                return
+            self.st.s["positions"][order["key"]] = {"key": order["key"], "budget": ev.get("budget"), "setup": ev.get("setup"),
+                                                    "symbol": ev["symbol"], "expiry": ev["expiry"], "strike": ev["strike"], "right": ev["right"],
+                                                    "qty": res["filled"], "entry": res["price"], "stop": order.get("stop"),
+                                                    "stopId": res.get("stopId"), "openedAt": now_s, "cost": res["price"] * 100 * res["filled"]}
+            self.st.note(f"✓ {self.broker.name} bought {res['filled']}× {tag} @ {res['price']:.2f}"
+                         f"{' · stop ' + format(order['stop'], '.2f') + ' at Webull' if res.get('stopId') else ''}")
+        elif ev["kind"] == "SELL":
+            plan, why = E.plan_sell(ev, self.st.s)
+            if plan:
+                await self._sell(self.st.s["positions"][plan["key"]], plan["qty"], plan["limit"], ev.get("price"), "the desk sold", now_s)
+
+    async def _sell(self, p: dict, qty: int, limit: float, hint, why: str, now_s: float) -> None:
+        res = await self.broker.sell(p, qty, limit, hint)
+        n = int(res.get("filled") or 0)
+        tag = f"{p['symbol']} {float(p['strike']):g}{p['right']}"
+        if not n:
+            self.st.note(f"✗ sell {qty}× {tag} not filled ({why}){' — ' + res['error'] if res.get('error') else ''}")
+            await self.broker.replace_stop(p)
+            return
+        pnl = (res["price"] - p["entry"]) * 100 * n
+        p["qty"] -= n
+        self.st.s["closed"].append({"day": E.et_day(now_s), "key": p["key"], "qty": n, "entry": p["entry"], "exit": res["price"], "pnl": round(pnl, 2), "at": now_s})
+        self.st.s["closed"] = self.st.s["closed"][-500:]
+        self.st.note(f"✓ {self.broker.name} sold {n}× {tag} @ {res['price']:.2f} ({why}) · {'+' if pnl >= 0 else '−'}${abs(pnl):.0f}")
+        if p["qty"] <= 0:
+            self.st.s["positions"].pop(p["key"], None)
+        else:
+            await self.broker.replace_stop(p)
+
+    async def housekeeping(self, now_s: float) -> None:
+        for p in list(self.st.s["positions"].values()):
+            if E.flatten_due(p, now_s):
+                await self._sell(p, p["qty"], 0.05, None, "15:50 ET flatten", now_s)
+
+    async def once(self) -> None:
+        now_s = time.time()
+        try:
+            evs = await self.fetch()
+            self.last_ok, self.last_error = now_s, None
+        except Exception as e:  # noqa: BLE001 — the stops at Webull and the 15:50 flatten do not need the feed
+            self.last_error = str(e)[:200]
+            evs = []
+        for ev in sorted(evs, key=lambda x: x["seq"]):
+            try:
+                await self.handle(ev, now_s)
+            except Exception as e:  # noqa: BLE001
+                self.st.note(f"✗ event {ev.get('seq')} failed: {e}")
+            self.st.s["since"] = max(self.st.s["since"], int(ev["seq"]))
+        await self.housekeeping(now_s)
+        self.st.save()
+
+    async def run(self) -> None:
+        if not (self.server and self.token and self.pub):
+            self.last_error = "set FAMLINK_SERVER, FAMLINK_TOKEN and FAMLINK_PUBKEY"
+        async with httpx.AsyncClient() as http:
+            self.http = http
+            while True:
+                if self.server and self.token and self.pub:
+                    await self.once()
+                await asyncio.sleep(POLL_S)
+
+
+# ── the page ────────────────────────────────────────────────────────────────────────────────────────────────────────
+LINK: Link | None = None
+
+
+@asynccontextmanager
+async def lifespan(app):
+    global LINK
+    LINK = Link()
+    task = asyncio.create_task(LINK.run())
+    yield
+    task.cancel()
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True}
+
+
+@app.get("/status")
+async def status():
+    """What the FAMFOLIO app shows as the LINK dot — no secrets, no account numbers."""
+    k = LINK
+    return {"mode": k.cfg.mode, "halted": k.st.s.get("halted"), "stopEnv": k.cfg.stopped, "feedOkAt": k.last_ok, "error": k.last_error,
+            "open": len(k.st.s["positions"]), "server": k.server_status,
+            "caps": {"maxContracts": k.cfg.max_contracts, "maxOrderUsd": k.cfg.max_order_usd, "dailyLossUsd": k.cfg.daily_loss_usd, "maxOpen": k.cfg.max_open}}
+
+
+@app.post("/stop")
+async def stop(key: str = Form(""), sell: str = Form("")):
+    want = os.getenv("FAMLINK_PANEL_KEY") or ""
+    if not want or not hmac.compare_digest(key, want):
+        raise HTTPException(403, "wrong panel key (set FAMLINK_PANEL_KEY on Railway)")
+    LINK.st.s["halted"] = True
+    LINK.st.note("■ STOP pressed — no new trades")
+    if sell:
+        for p in list(LINK.st.s["positions"].values()):
+            await LINK._sell(p, p["qty"], 0.05, None, "STOP + sell", time.time())
+    LINK.st.save()
+    return RedirectResponse("/", status_code=303)
+
+
+@app.post("/resume")
+async def resume(key: str = Form("")):
+    want = os.getenv("FAMLINK_PANEL_KEY") or ""
+    if not want or not hmac.compare_digest(key, want):
+        raise HTTPException(403, "wrong panel key")
+    LINK.st.s["halted"] = False
+    LINK.st.note("▶ resumed")
+    LINK.st.save()
+    return RedirectResponse("/", status_code=303)
+
+
+@app.get("/", response_class=HTMLResponse)
+async def page():
+    k = LINK
+    day = E.et_day(time.time())
+    pnl = sum(t["pnl"] for t in k.st.s["closed"] if t["day"] == day)
+    feed_age = time.time() - k.last_ok if k.last_ok else None
+    ok = feed_age is not None and feed_age < 15
+    rows = "".join(f"<tr><td>{html.escape(p['symbol'])} {float(p['strike']):g}{p['right']}</td><td>{p['qty']}</td><td>{p['entry']:.2f}</td>"
+                   f"<td>{'—' if not p.get('stop') else format(p['stop'], '.2f')}</td><td>{html.escape(str(p.get('setup')))}</td></tr>"
+                   for p in k.st.s["positions"].values()) or "<tr><td colspan=5 class=m>nothing open</td></tr>"
+    logs = "".join(f"<li><span class=m>{time.strftime('%m-%d %H:%M:%S', time.localtime(x['at']))}</span> {html.escape(x['text'])}</li>" for x in k.st.s["log"][:60])
+    mode_c = "#22c55e" if k.cfg.mode == "LIVE" else "#a78bfa"
+    return f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>FAM Link</title><style>
+body{{margin:0;background:#05070d;color:#fff;font:14px/1.5 Inter,system-ui,sans-serif;padding:16px;max-width:760px;margin:auto}}
+h1{{font:600 18px/1 system-ui;letter-spacing:.12em;color:#22d3ee;margin:8px 0 16px}} .m{{color:#94a3b8}} .card{{background:#0b1220;border:1px solid #1e293b;border-radius:12px;padding:14px;margin:12px 0}}
+table{{width:100%;border-collapse:collapse;font:13px ui-monospace,monospace}} td,th{{padding:6px 4px;border-bottom:1px solid #1e293b;text-align:left}}
+.pill{{display:inline-block;padding:3px 10px;border-radius:99px;font:600 12px system-ui}} ul{{list-style:none;padding:0;margin:0;font:12px ui-monospace,monospace}} li{{padding:3px 0}}
+input,button{{font:14px system-ui;padding:8px 10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff}} button{{cursor:pointer}}
+.stop{{background:#7f1d1d;border-color:#ef4444}}</style></head><body>
+<h1>FAM LINK</h1>
+<div class=card><span class=pill style="background:{mode_c}22;color:{mode_c}">{k.cfg.mode}</span>
+ <span class=pill style="background:{'#22c55e22' if ok else '#ef444422'};color:{'#22c55e' if ok else '#ef4444'}">FEED {'OK' if ok else 'DOWN'}</span>
+ {'<span class=pill style="background:#ef444422;color:#ef4444">STOPPED</span>' if k.st.s.get('halted') or k.cfg.stopped else ''}
+ <p class=m>today {'+' if pnl >= 0 else '−'}${abs(pnl):.0f} · max {k.cfg.max_contracts} contract(s) / ${k.cfg.max_order_usd:.0f} a trade · daily loss limit ${k.cfg.daily_loss_usd:.0f} · size {k.size_pct:.0f}%
+ {('<br><span style="color:#fca5a5">' + html.escape(k.last_error) + '</span>') if k.last_error else ''}</p></div>
+<div class=card><table><tr><th>contract</th><th>qty</th><th>entry</th><th>stop</th><th>setup</th></tr>{rows}</table></div>
+<div class=card><form method=post action=/stop style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+ <input name=key type=password placeholder="panel key" required><label class=m><input type=checkbox name=sell value=1> also sell open positions</label>
+ <button class=stop>STOP</button></form>
+ <form method=post action=/resume style="margin-top:8px;display:flex;gap:8px"><input name=key type=password placeholder="panel key" required><button>RESUME</button></form></div>
+<div class=card><ul>{logs or '<li class=m>no activity yet</li>'}</ul></div>
+</body></html>"""
