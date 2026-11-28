@@ -93,6 +93,10 @@ class WebullBroker:
         os.environ["AUTOTRADE_LIVE"] = "1"
         os.environ["AUTOTRADE_MAX_CONTRACTS"] = str(cfg.max_contracts)
         os.environ["AUTOTRADE_MAX_ORDER_USD"] = str(cfg.max_order_usd)
+        # The Webull API approval must outlive a restart. A Link has no Redis, so the broker's default (/tmp) would be wiped on
+        # every redeploy → a new "approve" request in the Webull app each time, and no trading until it is approved.
+        # Keep it on the /data volume instead. Set BEFORE the import: the broker reads it once, at import.
+        os.environ.setdefault("WEBULL_OPENAPI_TOKEN_DIR", str(_data() / "webull-token"))
         import webull_broker as wb
         self.wb = wb
 

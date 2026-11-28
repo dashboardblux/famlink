@@ -44,6 +44,7 @@ FAMFOLIO is free, carries no guarantees, and options can go to zero. You choose 
    - `WEBULL_ENV=production` (only when you want your real account)
    - `FAMLINK_MODE=LIVE`
 3. The first time the Link connects, Webull asks you to **approve the API login in the Webull app**. Approve it.
+   - The approval is kept on your `/data` volume, so restarts and redeploys don't ask again. Webull may still ask now and then when the approval expires, and the Link can't trade until you approve.
 
 ## Stopping
 

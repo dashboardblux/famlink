@@ -101,3 +101,16 @@ def test_flatten_at_1550_without_the_feed(tmp_path):
     from datetime import datetime
     t = datetime(2026, 11, 30, 15, 51, tzinfo=E.ET).timestamp()
     assert E.flatten_due({"expiry": "2026-11-30"}, t) and not E.flatten_due({"expiry": "2026-12-01"}, t)
+
+
+def test_webull_approval_lives_on_the_volume(tmp_path, monkeypatch):
+    """A restart must not ask the friend to approve the Webull API login again: the token goes to /data, not /tmp."""
+    monkeypatch.setenv("FAMLINK_DATA", str(tmp_path))
+    monkeypatch.delenv("WEBULL_OPENAPI_TOKEN_DIR", raising=False)
+    for k in ("AUTOTRADE_LIVE", "AUTOTRADE_MAX_CONTRACTS", "AUTOTRADE_MAX_ORDER_USD"):
+        monkeypatch.delenv(k, raising=False)
+    sys.modules.pop("webull_broker", None)
+    b = L.WebullBroker(E.Cfg(mode="LIVE"))
+    assert Path(b.wb.TOKEN_DIR) == tmp_path / "webull-token"
+    assert b.wb._token_path().parent == tmp_path / "webull-token"
+    sys.modules.pop("webull_broker", None)
