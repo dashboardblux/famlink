@@ -8,6 +8,11 @@ Variables (Railway → this service → Variables):
   FAMLINK_MODE · FAMLINK_MAX_CONTRACTS · FAMLINK_MAX_ORDER_USD · FAMLINK_DAILY_LOSS_USD · FAMLINK_MAX_OPEN · FAMLINK_STOP  (engine.py)
   LIVE only:  WEBULL_APP_KEY · WEBULL_APP_SECRET · WEBULL_ENV=production   (approve the API login in the Webull app)
   FAMLINK_DATA       where the Link keeps its state (default /data — attach a Railway volume there)
+  FAMLINK_APP        the FAMFOLIO app address for the one-tap Connect button (default https://dbx-zeta.vercel.app)
+
+ONE-TAP CONNECT (2026-12-24): FAMLINK_TOKEN is optional. A Link with no token shows "Connect to my FAMFOLIO"; the friend
+taps it, their own FAMFOLIO phone makes the token and the server hands it to POST /pair here (checked against this
+Link's one-time pair secret, kept in /data/pair.json). Nothing to copy or paste.
 
 EXITS DO NOT NEED THE FEED: a LIVE entry places a protective STOP at Webull right after it fills, and anything expiring
 today is closed at 15:50 ET by the Link itself.
@@ -20,6 +25,7 @@ import html
 import json
 import logging
 import os
+import secrets
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -34,6 +40,7 @@ import engine as E
 log = logging.getLogger("famlink")
 logging.basicConfig(level=logging.INFO)
 POLL_S = 2.0
+SIGNED_OUT_WAIT_S = 60.0
 FILL_WAIT_S = 60
 
 
@@ -45,6 +52,24 @@ def _data() -> Path:
         p = Path("/tmp/famlink")
         p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+class Pairing:
+    """The one-tap Connect record: the pair secret this Link shows on its page, and what FAMFOLIO sent back."""
+    def __init__(self, path: Path | None = None):
+        self.path = (path or _data()) / "pair.json"
+        try:
+            self.p = json.loads(self.path.read_text())
+        except Exception:  # noqa: BLE001
+            self.p = {}
+        if not self.p.get("secret"):
+            self.p["secret"] = secrets.token_urlsafe(24)
+            self.save()
+
+    def save(self) -> None:
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.p))
+        tmp.replace(self.path)
 
 
 class State:
@@ -161,9 +186,13 @@ class Link:
         self.st = state or State()
         self.broker = broker or (WebullBroker(self.cfg) if self.cfg.mode == "LIVE" else PaperBroker())
         self.http = http
-        self.server = (os.getenv("FAMLINK_SERVER") or "").rstrip("/")
-        self.token = os.getenv("FAMLINK_TOKEN") or ""
-        self.pub = os.getenv("FAMLINK_PUBKEY") or ""
+        self.pairing = Pairing(self.st.path.parent)
+        pp = self.pairing.p
+        self.server = (os.getenv("FAMLINK_SERVER") or pp.get("server") or "").rstrip("/")
+        self.token = os.getenv("FAMLINK_TOKEN") or pp.get("token") or ""
+        self.pub = os.getenv("FAMLINK_PUBKEY") or pp.get("pubkey") or ""
+        self.friend = pp.get("name") or ""
+        self.signed_out_until = 0.0
         self.last_ok = 0.0
         self.last_error: str | None = None
         self.size_pct = 100.0
@@ -181,6 +210,11 @@ class Link:
     async def fetch(self) -> list[dict]:
         r = await self.http.get(f"{self.server}/api/v1/famfolio/feed", params={"since": self.st.s["since"]},
                                 headers=self.hello(), timeout=8)
+        if r.status_code in (401, 403):
+            # a revoked / expired link token is not retried every 2 s (12-20: one link asked 430× in 15 min) —
+            # SIGNED_OUT_WAIT_S between tries; the stops at Webull and the 15:50 flatten keep running meanwhile
+            self.signed_out_until = time.time() + SIGNED_OUT_WAIT_S
+            raise RuntimeError(f"feed {r.status_code}: this Link is signed out — open this page and tap Connect to my FAMFOLIO")
         if r.status_code != 200:
             raise RuntimeError(f"feed {r.status_code}: {r.text[:120]}")
         j = r.json()
@@ -245,8 +279,11 @@ class Link:
     async def once(self) -> None:
         now_s = time.time()
         try:
-            evs = await self.fetch()
-            self.last_ok, self.last_error = now_s, None
+            if time.time() < getattr(self, "signed_out_until", 0.0):
+                evs = []                         # signed out: keep last_error showing, no request
+            else:
+                evs = await self.fetch()
+                self.last_ok, self.last_error = now_s, None
         except Exception as e:  # noqa: BLE001 — the stops at Webull and the 15:50 flatten do not need the feed
             self.last_error = str(e)[:200]
             evs = []
@@ -261,7 +298,7 @@ class Link:
 
     async def run(self) -> None:
         if not (self.server and self.token and self.pub):
-            self.last_error = "set FAMLINK_SERVER, FAMLINK_TOKEN and FAMLINK_PUBKEY"
+            self.last_error = "not connected yet — tap Connect to my FAMFOLIO on this page"
         async with httpx.AsyncClient() as http:
             self.http = http
             while True:
@@ -291,6 +328,45 @@ async def health():
     return {"ok": True}
 
 
+@app.post("/pair")
+async def pair(body: dict):
+    """One-tap Connect: FAMFOLIO's server hands this Link its token. Checked against this Link's own pair secret."""
+    k = LINK
+    got = str(body.get("pair") or "")
+    if not got or not hmac.compare_digest(got, k.pairing.p["secret"]):
+        raise HTTPException(403, "wrong pair secret")
+    token, server, pub = str(body.get("token") or ""), str(body.get("server") or "").rstrip("/"), str(body.get("pubkey") or "")
+    if not token.startswith("fl_") or not server.startswith("https://"):
+        raise HTTPException(400, "bad connect")
+    k.pairing.p.update({"token": token, "server": server, "pubkey": pub, "name": str(body.get("name") or "")[:40], "at": time.time()})
+    pin = str(body.get("panel") or "")
+    if pin:
+        if not (pin.isdigit() and 4 <= len(pin) <= 8):
+            raise HTTPException(400, "the STOP PIN is 4-8 digits")
+        k.pairing.p["panel"] = pin
+    k.pairing.save()
+    k.token, k.friend = token, k.pairing.p["name"]
+    if not os.getenv("FAMLINK_SERVER"):
+        k.server = server
+    if not os.getenv("FAMLINK_PUBKEY"):
+        k.pub = pub
+    k.last_error, k.signed_out_until = None, 0.0
+    k.st.note(f"✓ connected to FAMFOLIO{(' as ' + k.friend) if k.friend else ''}")
+    k.st.save()
+    return {"ok": True}
+
+
+def _panel_key() -> str:
+    """The STOP password: Railway's FAMLINK_PANEL_KEY, or the STOP PIN the friend picked when they tapped Connect."""
+    return os.getenv("FAMLINK_PANEL_KEY") or (LINK.pairing.p.get("panel") if LINK else "") or ""
+
+
+def _connect_url() -> str:
+    dom = (os.getenv("RAILWAY_PUBLIC_DOMAIN") or "").strip()
+    app_url = (os.getenv("FAMLINK_APP") or "https://dbx-zeta.vercel.app").rstrip("/")
+    return f"{app_url}/famfolio/connect#u=https://{dom}&p={LINK.pairing.p['secret']}" if dom else ""
+
+
 @app.get("/status")
 async def status():
     """What the FAMFOLIO app shows as the LINK dot — no secrets, no account numbers."""
@@ -302,9 +378,9 @@ async def status():
 
 @app.post("/stop")
 async def stop(key: str = Form(""), sell: str = Form("")):
-    want = os.getenv("FAMLINK_PANEL_KEY") or ""
+    want = _panel_key()
     if not want or not hmac.compare_digest(key, want):
-        raise HTTPException(403, "wrong panel key (set FAMLINK_PANEL_KEY on Railway)")
+        raise HTTPException(403, "wrong STOP PIN")
     LINK.st.s["halted"] = True
     LINK.st.note("■ STOP pressed — no new trades")
     if sell:
@@ -316,9 +392,9 @@ async def stop(key: str = Form(""), sell: str = Form("")):
 
 @app.post("/resume")
 async def resume(key: str = Form("")):
-    want = os.getenv("FAMLINK_PANEL_KEY") or ""
+    want = _panel_key()
     if not want or not hmac.compare_digest(key, want):
-        raise HTTPException(403, "wrong panel key")
+        raise HTTPException(403, "wrong STOP PIN")
     LINK.st.s["halted"] = False
     LINK.st.note("▶ resumed")
     LINK.st.save()
@@ -337,6 +413,20 @@ async def page():
                    for p in k.st.s["positions"].values()) or "<tr><td colspan=5 class=m>nothing open</td></tr>"
     logs = "".join(f"<li><span class=m>{time.strftime('%m-%d %H:%M:%S', time.localtime(x['at']))}</span> {html.escape(x['text'])}</li>" for x in k.st.s["log"][:60])
     mode_c = "#22c55e" if k.cfg.mode == "LIVE" else "#a78bfa"
+    needs = not k.token or time.time() < getattr(k, "signed_out_until", 0) or "signed out" in (k.last_error or "")
+    cu = _connect_url()
+    panel = ("""<div class=card><form method=post action=/stop style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+ <input name=key type=password placeholder="STOP PIN" inputmode=numeric required><label class=m><input type=checkbox name=sell value=1> also sell open positions</label>
+ <button class=stop>STOP</button></form>
+ <form method=post action=/resume style="margin-top:8px;display:flex;gap:8px"><input name=key type=password placeholder="STOP PIN" inputmode=numeric required><button>RESUME</button></form></div>""" if _panel_key() else
+             """<div class=card><span class=m>STOP lives in your FAMFOLIO app.</span></div>""")
+    connect = (f"""<div class=card style="border-color:#22d3ee;text-align:center;padding:22px">
+ <div style="font:600 18px system-ui;margin-bottom:6px">{'Connect your Link' if not k.token else 'Reconnect your Link'}</div>
+ <div class=m style="margin-bottom:16px">One tap. Your FAMFOLIO app does the rest: nothing to copy or paste.</div>
+ <a href="{html.escape(cu)}" style="display:block;padding:15px;border-radius:99px;background:linear-gradient(90deg,#22d3ee,#34d399);color:#04131c;font:700 17px system-ui;text-decoration:none">Connect to my FAMFOLIO</a>
+ <div class=m style="margin-top:10px;font-size:12px">Open this on the phone where you use FAMFOLIO.</div></div>""" if cu else
+               """<div class=card style="border-color:#fbbf24"><b>Almost there.</b> <span class=m>In Railway open this service → Settings → Networking → <b>Generate Domain</b>, then open that address.</span></div>""") if needs else (
+               f'<div class=m style="margin:-8px 0 8px">✓ connected to FAMFOLIO{(" as " + html.escape(k.friend)) if k.friend else ""}</div>')
     return f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>FAM Link</title><style>
 body{{margin:0;background:#05070d;color:#fff;font:14px/1.5 Inter,system-ui,sans-serif;padding:16px;max-width:760px;margin:auto}}
@@ -346,15 +436,13 @@ table{{width:100%;border-collapse:collapse;font:13px ui-monospace,monospace}} td
 input,button{{font:14px system-ui;padding:8px 10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff}} button{{cursor:pointer}}
 .stop{{background:#7f1d1d;border-color:#ef4444}}</style></head><body>
 <h1>FAM LINK</h1>
+{connect}
 <div class=card><span class=pill style="background:{mode_c}22;color:{mode_c}">{k.cfg.mode}</span>
  <span class=pill style="background:{'#22c55e22' if ok else '#ef444422'};color:{'#22c55e' if ok else '#ef4444'}">FEED {'OK' if ok else 'DOWN'}</span>
  {'<span class=pill style="background:#ef444422;color:#ef4444">STOPPED</span>' if k.st.s.get('halted') or k.cfg.stopped else ''}
  <p class=m>today {'+' if pnl >= 0 else '−'}${abs(pnl):.0f} · max {k.cfg.max_contracts} contract(s) / ${k.cfg.max_order_usd:.0f} a trade · daily loss limit ${k.cfg.daily_loss_usd:.0f} · size {k.size_pct:.0f}%
  {('<br><span style="color:#fca5a5">' + html.escape(k.last_error) + '</span>') if k.last_error else ''}</p></div>
 <div class=card><table><tr><th>contract</th><th>qty</th><th>entry</th><th>stop</th><th>setup</th></tr>{rows}</table></div>
-<div class=card><form method=post action=/stop style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
- <input name=key type=password placeholder="panel key" required><label class=m><input type=checkbox name=sell value=1> also sell open positions</label>
- <button class=stop>STOP</button></form>
- <form method=post action=/resume style="margin-top:8px;display:flex;gap:8px"><input name=key type=password placeholder="panel key" required><button>RESUME</button></form></div>
+{panel}
 <div class=card><ul>{logs or '<li class=m>no activity yet</li>'}</ul></div>
 </body></html>"""

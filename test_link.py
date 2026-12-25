@@ -124,3 +124,54 @@ def test_hello_reports_mode_and_page_only(monkeypatch):
     assert h == {"X-Link-Token": "tok", "X-Link-Mode": "PAPER", "X-Link-Url": "https://famlink-production-1a2b.up.railway.app"}
     monkeypatch.delenv("RAILWAY_PUBLIC_DOMAIN")
     assert "X-Link-Url" not in L.Link(broker=object(), http=object()).hello()
+
+
+def test_signed_out_link_backs_off_60s():
+    """12-20: a revoked token was asked 430× in 15 min — one try, then SIGNED_OUT_WAIT_S of quiet."""
+    import asyncio, time
+    import link as L
+    calls = {"n": 0}
+
+    class R:
+        status_code = 401
+        text = "Not authenticated"
+
+    class H:
+        async def get(self, *a, **k):
+            calls["n"] += 1
+            return R()
+    k = L.Link.__new__(L.Link)
+    k.server, k.token, k.pub = "https://x", "t", "p"
+    k.http = H(); k.last_ok = None; k.last_error = None
+    k.hello = lambda: {}
+    k.st = type("S", (), {"s": {"since": 0, "positions": {}}, "save": lambda self: None, "note": lambda self, m: None})()
+    async def go():
+        for _ in range(5):
+            await k.once()
+    asyncio.run(go())
+    assert calls["n"] == 1 and "signed out" in k.last_error
+
+
+def test_one_tap_connect_pairs_with_the_secret_only(tmp_path, monkeypatch):
+    """12-24 desk: a fresh Link has no token and shows Connect; FAMFOLIO hands it the token + STOP PIN via /pair."""
+    import pytest
+    from fastapi import HTTPException
+    monkeypatch.delenv("FAMLINK_TOKEN", raising=False)
+    monkeypatch.delenv("FAMLINK_SERVER", raising=False)
+    monkeypatch.delenv("FAMLINK_PUBKEY", raising=False)
+    monkeypatch.delenv("FAMLINK_PANEL_KEY", raising=False)
+    monkeypatch.setenv("RAILWAY_PUBLIC_DOMAIN", "my-link.up.railway.app")
+    k = L.Link(state=L.State(tmp_path), broker=L.PaperBroker())
+    monkeypatch.setattr(L, "LINK", k)
+    assert not k.token and k.pairing.p["secret"]
+    assert "Connect to my FAMFOLIO" in asyncio.run(L.page())
+    assert f"#u=https://my-link.up.railway.app&p={k.pairing.p['secret']}" in L._connect_url()
+    with pytest.raises(HTTPException):
+        asyncio.run(L.pair({"pair": "nope", "token": "fl_x", "server": "https://s"}))
+    with pytest.raises(HTTPException):
+        asyncio.run(L.pair({"pair": k.pairing.p["secret"], "token": "fl_x", "server": "https://s", "panel": "12"}))
+    asyncio.run(L.pair({"pair": k.pairing.p["secret"], "token": "fl_abc", "server": "https://s", "pubkey": PUB, "name": "Jo", "panel": "4321"}))
+    assert (k.token, k.server, k.pub) == ("fl_abc", "https://s", PUB) and L._panel_key() == "4321"
+    assert "connected to FAMFOLIO as Jo" in asyncio.run(L.page())
+    k2 = L.Link(state=L.State(tmp_path), broker=L.PaperBroker())             # survives a restart (the volume)
+    assert k2.token == "fl_abc" and k2.pairing.p["secret"] == k.pairing.p["secret"]

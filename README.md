@@ -11,29 +11,18 @@ FAM Link is a small service that runs on **your own Railway account** with **you
 
 FAMFOLIO is free, carries no guarantees, and options can go to zero. You choose your size and can stop at any time.
 
-## Setup (about 15 minutes)
+## Setup (about 5 minutes)
 
-1. **Railway:** create an account and pick the **Hobby** plan ($5/month). The free plan puts services to sleep, which doesn't work for a Link.
-2. **Deploy:** New Project → Deploy from GitHub → choose the FAM Link repo the desk shares with you. Then open the service's Settings:
-   - Add a **Volume** mounted at `/data`. This is where the Link remembers what it holds.
-   - Keep **Replicas at 1**. Two copies would place every trade twice.
-   - Under Networking, click **Generate Domain** to get your Link's page.
-3. **FAMFOLIO app → Settings → Link:** tap **Make Link token**. It's shown only once. Copy it along with the **public key**.
-4. **Railway → your service → Variables:** add these.
+1. In the **FAMFOLIO app → Your Link**, tap **Set up my Link**. Railway opens. Sign up (Continue with Google is quickest) and pick the **Hobby** plan ($5/month, billed to you). The free plan puts services to sleep, which doesn't work for a Link.
+2. Tap **Deploy**. There is nothing to type: the FAMFOLIO server, the feed's public key, PAPER mode, the safe limits and the `/data` volume are already filled in. Wait about 2 minutes until it says **Online**.
+3. Tap your Link's address (it ends in `.up.railway.app`). On your Link's page tap **Connect to my FAMFOLIO**, pick a **STOP PIN**, and you're done. The app makes your Link token and hands it to your Link; nothing to copy or paste.
 
-   | Variable | Value |
-   |---|---|
-   | `FAMLINK_SERVER` | the FAMFOLIO server address the desk gives you |
-   | `FAMLINK_TOKEN` | the Link token from step 3 |
-   | `FAMLINK_PUBKEY` | the public key from step 3 |
-   | `FAMLINK_PANEL_KEY` | a password you choose, for the STOP button on your Link's page |
-   | `FAMLINK_MODE` | `PAPER` to start (the default) |
-   | `FAMLINK_MAX_CONTRACTS` | contracts per trade (default 1) |
-   | `FAMLINK_MAX_ORDER_USD` | dollars per trade (default 200) |
-   | `FAMLINK_DAILY_LOSS_USD` | no new trades once you've lost this much today (default 100) |
-   | `FAMLINK_MAX_OPEN` | positions open at once (default 2) |
+Your Link starts in **PAPER**: trades fill at the desk's own prices and no money moves. Its page shows **PAPER** and **FEED OK**.
 
-5. Open your Link's page. You should see **PAPER** and **FEED OK**. In PAPER mode, trades fill at the desk's own prices and no money moves.
+<details><summary>Connect by hand instead (advanced)</summary>
+
+In the app, open "Connect by hand", tap **Make Link token**, and add these on Railway → your service → Variables: `FAMLINK_TOKEN` (the token), `FAMLINK_PANEL_KEY` (a STOP password), and if missing `FAMLINK_SERVER` and `FAMLINK_PUBKEY` (shown in the app). Optional limits: `FAMLINK_MAX_CONTRACTS` (1), `FAMLINK_MAX_ORDER_USD` (200), `FAMLINK_DAILY_LOSS_USD` (100), `FAMLINK_MAX_OPEN` (2). Keep **Replicas at 1**.
+</details>
 
 ## Going LIVE (only after your paper week)
 
@@ -48,6 +37,6 @@ FAMFOLIO is free, carries no guarantees, and options can go to zero. You choose 
 
 ## Stopping
 
-- **On your Link's page:** enter your panel key and press **STOP**. You can also tick *also sell open positions*. New trades stop at once.
+- **On your Link's page:** enter your STOP PIN and press **STOP**. You can also tick *also sell open positions*. New trades stop at once.
 - **On Railway:** set `FAMLINK_STOP=1`. Exits still run.
 - **To stop everything:** remove the service on Railway.
