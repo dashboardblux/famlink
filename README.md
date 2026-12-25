@@ -26,14 +26,12 @@ In the app, open "Connect by hand", tap **Make Link token**, and add these on Ra
 
 ## Going LIVE (only after your paper week)
 
-1. **Webull:** apply for OpenAPI access, then create an **App Key** and **App Secret** and turn on 2FA.
-   - To rehearse first, use Webull's **sandbox** keys (paper money at Webull) and leave `WEBULL_ENV` unset.
-2. **Railway Variables:** add these.
-   - `WEBULL_APP_KEY` and `WEBULL_APP_SECRET`
-   - `WEBULL_ENV=production` (only when you want your real account)
-   - `FAMLINK_MODE=LIVE`
-3. The first time the Link connects, Webull asks you to **approve the API login in the Webull app**. Approve it.
-   - The approval is kept on your `/data` volume, so restarts and redeploys don't ask again. Webull may still ask now and then when the approval expires, and the Link can't trade until you approve.
+1. **Webull:** apply for OpenAPI access (API management). Once approved, make an **App Key** and **App Secret**.
+2. **Your Link's page → Go LIVE:** paste the App Key, the App Secret and your STOP PIN, then tap **Save my keys**. They are kept only on your Link's `/data` volume (owner-only), never on FAMFOLIO and never with the desk.
+3. **Webull app:** approve the API login it asks for, then refresh your Link's page. It says **Webull approved**.
+4. Tick *I understand real money will trade* and tap **Go LIVE**. Your limits still apply. **Back to PAPER** is one tap (with your PIN), and switching only happens when nothing is open.
+
+(Setting `WEBULL_APP_KEY`, `WEBULL_APP_SECRET`, `WEBULL_ENV=production` and `FAMLINK_MODE=LIVE` on Railway by hand still works.)
 
 ## Stopping
 

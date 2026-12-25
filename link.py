@@ -14,12 +14,17 @@ ONE-TAP CONNECT (2026-12-24): FAMLINK_TOKEN is optional. A Link with no token sh
 taps it, their own FAMFOLIO phone makes the token and the server hands it to POST /pair here (checked against this
 Link's one-time pair secret, kept in /data/pair.json). Nothing to copy or paste.
 
+GO LIVE FORM (2026-12-24): the friend's own Link page takes their Webull App Key + App Secret (with their STOP PIN), keeps them
+ONLY on this Link's /data volume (live.json, owner-only), asks Webull for the API approval, and switches LIVE / back to PAPER
+on the PIN. Nothing touches Railway's settings; the keys never leave the friend's Link. A switch only happens with nothing open.
+
 EXITS DO NOT NEED THE FEED: a LIVE entry places a protective STOP at Webull right after it fills, and anything expiring
 today is closed at 15:50 ET by the Link itself.
 """
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hmac
 import html
 import json
@@ -70,6 +75,41 @@ class Pairing:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.p))
         tmp.replace(self.path)
+
+
+class LiveStore:
+    """The friend's Webull keys + the mode they picked on this page. Owner-only file on the /data volume."""
+    def __init__(self, path: Path | None = None):
+        self.path = (path or _data()) / "live.json"
+        try:
+            self.v = json.loads(self.path.read_text())
+        except Exception:  # noqa: BLE001
+            self.v = {}
+
+    def save(self) -> None:
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.v))
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        tmp.replace(self.path)
+
+    @property
+    def has_keys(self) -> bool:
+        return bool(self.v.get("key") and self.v.get("secret"))
+
+    def apply_env(self) -> None:
+        """Put the saved keys where the Webull connector reads them (Railway variables still win if set)."""
+        if self.has_keys and not os.getenv("WEBULL_APP_KEY"):
+            os.environ["WEBULL_APP_KEY"], os.environ["WEBULL_APP_SECRET"] = self.v["key"], self.v["secret"]
+            os.environ["WEBULL_ENV"] = "production"
+
+
+def _wb():
+    os.environ.setdefault("WEBULL_OPENAPI_TOKEN_DIR", str(_data() / "webull-token"))
+    import webull_broker as wb
+    return wb
 
 
 class State:
@@ -184,6 +224,10 @@ class Link:
     def __init__(self, cfg: E.Cfg | None = None, state: State | None = None, broker=None, http=None):
         self.cfg = cfg or E.Cfg.from_env()
         self.st = state or State()
+        self.live = LiveStore(self.st.path.parent)
+        self.live.apply_env()
+        if self.live.v.get("mode") in ("LIVE", "PAPER") and cfg is None:
+            self.cfg = dataclasses.replace(self.cfg, mode=self.live.v["mode"])   # the friend's own switch on this page wins
         self.broker = broker or (WebullBroker(self.cfg) if self.cfg.mode == "LIVE" else PaperBroker())
         self.http = http
         self.pairing = Pairing(self.st.path.parent)
@@ -356,9 +400,111 @@ async def pair(body: dict):
     return {"ok": True}
 
 
+_PIN_FAILS: dict = {"n": 0, "until": 0.0}
+
+
+def _check_pin(pin: str) -> None:
+    """The STOP PIN guards STOP / RESUME / the Go LIVE form. 5 wrong tries lock it for 10 minutes."""
+    if time.time() < _PIN_FAILS["until"]:
+        raise HTTPException(429, "too many wrong PINs — try again in 10 minutes")
+    want = _panel_key()
+    if not want or not hmac.compare_digest(str(pin), want):
+        _PIN_FAILS["n"] += 1
+        if _PIN_FAILS["n"] >= 5:
+            _PIN_FAILS.update(n=0, until=time.time() + 600)
+        raise HTTPException(403, "wrong STOP PIN")
+    _PIN_FAILS["n"] = 0
+
+
 def _panel_key() -> str:
     """The STOP password: Railway's FAMLINK_PANEL_KEY, or the STOP PIN the friend picked when they tapped Connect."""
     return os.getenv("FAMLINK_PANEL_KEY") or (LINK.pairing.p.get("panel") if LINK else "") or ""
+
+
+def _webull_state() -> str:
+    try:
+        return str(_wb().auth_status().get("state") or "IDLE") if LINK and LINK.live.has_keys else "NO KEYS"
+    except Exception:  # noqa: BLE001
+        return "IDLE"
+
+
+@app.post("/live/keys")
+async def live_keys(key: str = Form(""), secret: str = Form(""), pin: str = Form("")):
+    """Step 1 of Go LIVE: save the friend's Webull App Key + Secret here (only here) and ask Webull for the approval."""
+    _check_pin(pin)
+    k = LINK
+    key, secret = key.strip(), secret.strip()
+    if not (8 <= len(key) <= 200 and 8 <= len(secret) <= 200) or any(c.isspace() for c in key + secret):
+        raise HTTPException(400, "that doesn't look like a Webull App Key and App Secret — copy them again from Webull")
+    if k.cfg.mode == "LIVE" and k.st.s["positions"]:
+        raise HTTPException(409, "your Link holds trades on LIVE — change keys when nothing is open")
+    k.live.v.update(key=key, secret=secret, savedAt=time.time())
+    k.live.save()
+    os.environ["WEBULL_APP_KEY"], os.environ["WEBULL_APP_SECRET"], os.environ["WEBULL_ENV"] = key, secret, "production"
+    try:
+        _wb().start_auth(force=True)
+    except Exception as e:  # noqa: BLE001
+        k.st.note(f"✗ Webull approval request failed: {e}")
+    k.st.note("✓ Webull keys saved on this Link · approve the API login in the Webull app")
+    k.st.save()
+    return RedirectResponse("/#live", status_code=303)
+
+
+@app.post("/live/approve")
+async def live_approve(pin: str = Form("")):
+    """Ask Webull again for the approval (the request in the app expires after 5 minutes)."""
+    _check_pin(pin)
+    if not LINK.live.has_keys:
+        raise HTTPException(409, "add your Webull keys first")
+    _wb().start_auth(force=True)
+    return RedirectResponse("/#live", status_code=303)
+
+
+def _switch(mode: str) -> None:
+    k = LINK
+    if k.st.s["positions"]:
+        raise HTTPException(409, "your Link is holding a trade — switch when nothing is open (after 3:50 PM ET is easiest)")
+    k.cfg = dataclasses.replace(k.cfg, mode=mode)
+    k.broker = WebullBroker(k.cfg) if mode == "LIVE" else PaperBroker()
+    k.live.v["mode"] = mode
+    k.live.save()
+    k.st.note("● LIVE: trades now go to your own Webull account" if mode == "LIVE" else "● back to PAPER: no money moves")
+    k.st.save()
+
+
+@app.post("/live/on")
+async def live_on(pin: str = Form(""), sure: str = Form("")):
+    _check_pin(pin)
+    if not LINK.live.has_keys and not os.getenv("WEBULL_APP_KEY"):
+        raise HTTPException(409, "add your Webull keys first")
+    if _webull_state() != "READY":
+        raise HTTPException(409, "Webull hasn't approved the API login yet — approve it in the Webull app, then try again")
+    if not sure:
+        raise HTTPException(400, "tick the box to confirm you understand real money will trade")
+    _switch("LIVE")
+    return RedirectResponse("/#live", status_code=303)
+
+
+@app.post("/live/off")
+async def live_off(pin: str = Form("")):
+    _check_pin(pin)
+    _switch("PAPER")
+    return RedirectResponse("/#live", status_code=303)
+
+
+@app.post("/live/forget")
+async def live_forget(pin: str = Form("")):
+    _check_pin(pin)
+    k = LINK
+    if k.cfg.mode == "LIVE":
+        raise HTTPException(409, "go back to PAPER first")
+    k.live.v.pop("key", None); k.live.v.pop("secret", None)
+    k.live.save()
+    for v in ("WEBULL_APP_KEY", "WEBULL_APP_SECRET"):
+        os.environ.pop(v, None)
+    k.st.note("✓ Webull keys removed from this Link")
+    k.st.save()
+    return RedirectResponse("/#live", status_code=303)
 
 
 def _connect_url() -> str:
@@ -378,9 +524,7 @@ async def status():
 
 @app.post("/stop")
 async def stop(key: str = Form(""), sell: str = Form("")):
-    want = _panel_key()
-    if not want or not hmac.compare_digest(key, want):
-        raise HTTPException(403, "wrong STOP PIN")
+    _check_pin(key)
     LINK.st.s["halted"] = True
     LINK.st.note("■ STOP pressed — no new trades")
     if sell:
@@ -392,13 +536,38 @@ async def stop(key: str = Form(""), sell: str = Form("")):
 
 @app.post("/resume")
 async def resume(key: str = Form("")):
-    want = _panel_key()
-    if not want or not hmac.compare_digest(key, want):
-        raise HTTPException(403, "wrong STOP PIN")
+    _check_pin(key)
     LINK.st.s["halted"] = False
     LINK.st.note("▶ resumed")
     LINK.st.save()
     return RedirectResponse("/", status_code=303)
+
+
+def _golive_card(k) -> str:
+    """The GO LIVE card: keys → approve in the Webull app → switch. Each step on the STOP PIN."""
+    pin = '<input name=pin type=password inputmode=numeric placeholder="STOP PIN" required style="width:110px">'
+    ws = _webull_state()
+    if k.cfg.mode == "LIVE":
+        return f"""<div class=card id=live style="border-color:#22c55e"><b style="color:#22c55e">LIVE</b> <span class=m>· trades go to your own Webull account, within your limits.</span>
+ <form method=post action=/live/off style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">{pin}<button>Back to PAPER</button></form>
+ <div class=m style="font-size:12px;margin-top:6px">Switching only works when nothing is open.</div></div>"""
+    if not k.live.has_keys and not os.getenv("WEBULL_APP_KEY"):
+        return f"""<div class=card id=live><div style="font:600 16px system-ui;margin-bottom:6px">Go LIVE · after your paper week</div>
+ <ol class=m style="margin:0 0 10px;padding-left:18px;line-height:1.7"><li>At <b>webull.com</b>: OpenAPI (API management) approved → make an <b>App Key</b> and <b>App Secret</b>.</li>
+ <li>Paste them here. They stay on <b>this</b> Link only: never on FAMFOLIO, never with the desk.</li></ol>
+ <form method=post action=/live/keys style="display:grid;gap:8px">
+ <input name=key placeholder="Webull App Key" autocomplete=off required><input name=secret type=password placeholder="Webull App Secret" autocomplete=off required>
+ <div style="display:flex;gap:8px;flex-wrap:wrap">{pin}<button>Save my keys</button></div></form></div>"""
+    label = {"READY": ("✓ Webull approved", "#22c55e"), "PENDING": ("Waiting: open the Webull app and approve the API login", "#fbbf24"),
+             "FAILED": ("Webull didn't approve in time — ask again", "#ef4444")}.get(ws, ("Ask Webull for the approval", "#fbbf24"))
+    ready = ws == "READY"
+    return f"""<div class=card id=live><div style="font:600 16px system-ui;margin-bottom:6px">Go LIVE</div>
+ <div style="color:{label[1]};margin-bottom:10px">{html.escape(label[0])}</div>
+ {'' if ready else f'<form method=post action=/live/approve style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">{pin}<button>Ask Webull again</button></form><div class=m style="font-size:12px;margin:-4px 0 10px">Refresh this page after you approve in the Webull app.</div>'}
+ <form method=post action=/live/on style="display:grid;gap:8px;opacity:{1 if ready else .5}">
+ <label class=m><input type=checkbox name=sure value=1 {'' if ready else 'disabled'}> I understand real money will trade in my Webull account, within my limits ({k.cfg.max_contracts} contract(s), ${k.cfg.max_order_usd:.0f} a trade, ${k.cfg.daily_loss_usd:.0f} daily loss).</label>
+ <div style="display:flex;gap:8px;flex-wrap:wrap">{pin}<button style="background:#14532d;border-color:#22c55e" {'' if ready else 'disabled'}>Go LIVE</button></div></form>
+ <form method=post action=/live/forget style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">{pin}<button>Remove my keys</button></form></div>"""
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -420,6 +589,7 @@ async def page():
  <button class=stop>STOP</button></form>
  <form method=post action=/resume style="margin-top:8px;display:flex;gap:8px"><input name=key type=password placeholder="STOP PIN" inputmode=numeric required><button>RESUME</button></form></div>""" if _panel_key() else
              """<div class=card><span class=m>STOP lives in your FAMFOLIO app.</span></div>""")
+    golive = _golive_card(k) if (k.token and not needs) else ""
     connect = (f"""<div class=card style="border-color:#22d3ee;text-align:center;padding:22px">
  <div style="font:600 18px system-ui;margin-bottom:6px">{'Connect your Link' if not k.token else 'Reconnect your Link'}</div>
  <div class=m style="margin-bottom:16px">One tap. Your FAMFOLIO app does the rest: nothing to copy or paste.</div>
@@ -444,5 +614,6 @@ input,button{{font:14px system-ui;padding:8px 10px;border-radius:8px;border:1px 
  {('<br><span style="color:#fca5a5">' + html.escape(k.last_error) + '</span>') if k.last_error else ''}</p></div>
 <div class=card><table><tr><th>contract</th><th>qty</th><th>entry</th><th>stop</th><th>setup</th></tr>{rows}</table></div>
 {panel}
+{golive}
 <div class=card><ul>{logs or '<li class=m>no activity yet</li>'}</ul></div>
 </body></html>"""

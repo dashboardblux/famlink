@@ -175,3 +175,52 @@ def test_one_tap_connect_pairs_with_the_secret_only(tmp_path, monkeypatch):
     assert "connected to FAMFOLIO as Jo" in asyncio.run(L.page())
     k2 = L.Link(state=L.State(tmp_path), broker=L.PaperBroker())             # survives a restart (the volume)
     assert k2.token == "fl_abc" and k2.pairing.p["secret"] == k.pairing.p["secret"]
+
+
+def test_go_live_form_pin_approval_and_nothing_open(tmp_path, monkeypatch):
+    """12-24 desk: Go LIVE from the Link's own page — keys stay on the Link, each step on the STOP PIN."""
+    import pytest
+    import types
+    from fastapi import HTTPException
+    for v in ("FAMLINK_TOKEN", "FAMLINK_PANEL_KEY", "FAMLINK_MODE", "WEBULL_APP_KEY", "WEBULL_APP_SECRET", "WEBULL_ENV"):
+        monkeypatch.delenv(v, raising=False)
+    fake = types.SimpleNamespace(state="IDLE")
+    fake.start_auth = lambda force=False: fake.__setattr__("state", "PENDING")
+    fake.auth_status = lambda: {"state": fake.state}
+    monkeypatch.setattr(L, "_wb", lambda: fake)
+    monkeypatch.setattr(L, "WebullBroker", lambda cfg: "WEBULL")
+    k = L.Link(state=L.State(tmp_path), broker=L.PaperBroker())
+    monkeypatch.setattr(L, "LINK", k)
+    L._PIN_FAILS.update(n=0, until=0.0)
+    asyncio.run(L.pair({"pair": k.pairing.p["secret"], "token": "fl_abc", "server": "https://s", "pubkey": PUB, "panel": "2468"}))
+    assert "Save my keys" in asyncio.run(L.page())
+    with pytest.raises(HTTPException):                                       # wrong PIN
+        asyncio.run(L.live_keys(key="AK12345678", secret="SK12345678", pin="1111"))
+    asyncio.run(L.live_keys(key="AK12345678", secret="SK12345678", pin="2468"))
+    assert k.live.has_keys and fake.state == "PENDING" and L.os.environ["WEBULL_ENV"] == "production"
+    assert oct(L.os.stat(k.live.path).st_mode & 0o777) == "0o600"
+    with pytest.raises(HTTPException):                                       # not approved in the Webull app yet
+        asyncio.run(L.live_on(pin="2468", sure="1"))
+    fake.state = "READY"
+    with pytest.raises(HTTPException):                                       # must tick "real money"
+        asyncio.run(L.live_on(pin="2468", sure=""))
+    k.st.s["positions"]["x"] = {"qty": 1}
+    with pytest.raises(HTTPException):                                       # never switch with a trade open
+        asyncio.run(L.live_on(pin="2468", sure="1"))
+    k.st.s["positions"].clear()
+    asyncio.run(L.live_on(pin="2468", sure="1"))
+    assert k.cfg.mode == "LIVE" and k.broker == "WEBULL"
+    with pytest.raises(HTTPException):                                       # keys stay while LIVE
+        asyncio.run(L.live_forget(pin="2468"))
+    k2 = L.Link(state=L.State(tmp_path), broker=L.PaperBroker())             # the switch survives a restart
+    assert k2.cfg.mode == "LIVE"
+    asyncio.run(L.live_off(pin="2468"))
+    asyncio.run(L.live_forget(pin="2468"))
+    assert k.cfg.mode == "PAPER" and not k.live.has_keys
+    for _ in range(5):                                                        # 5 wrong PINs lock it
+        with pytest.raises(HTTPException):
+            asyncio.run(L.live_off(pin="0000"))
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(L.live_off(pin="2468"))
+    assert e.value.status_code == 429
+    L._PIN_FAILS.update(n=0, until=0.0)
